@@ -20,7 +20,7 @@
 #define BOARD_PINOUT_H_
 
     //  LoRa Radio
-    #define HAS_SX1262          // E22-400M30S on this board reports "SX1261" chip type, so SX1268 class is not detected
+    #define HAS_SX1268
     #define HAS_1W_LORA
     #define HAS_TCXO
     #define RADIO_SCLK_PIN      5
