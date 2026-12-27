@@ -269,7 +269,7 @@ function loadSettings(settings) {
                     name="lora.${index}.signalBandwidth" 
                     id="lora.${index}.signalBandwidth" 
                     value="${lora.signalBandwidth}"
-                    min="62500"
+                    min="7810"
                     max="500000"
                     required>
                 <label for="lora.${index}.signalBandwidth">BW</label>
