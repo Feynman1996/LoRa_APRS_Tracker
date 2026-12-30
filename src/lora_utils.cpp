@@ -41,6 +41,13 @@ int     backoffMax      = 4;    // Max Backoff value (number of CAD slots to wai
 unsigned long cadStartTime = 0;
 bool cadNoticeShown = false;
 
+// === E22-400M33S 极窄带(15.63kHz / SF12) 调优参数 ===
+// 新版 E22-M 规格书要求 DIO3 TCXO 电压为 2.2V；若为早期批次或想对比频偏，可改为 1.8f
+#define E22_TCXO_VOLTAGE     2.2f
+#define E22_TCXO_DELAY_US    10000
+// 静态频偏软件补偿（单位 Hz，默认 0）：若实测两机存在固定 FreqErr，只在一台设备上填入补偿值
+#define LORA_FREQ_OFFSET_HZ  0
+
 #if defined(HAS_SX1262)
     SX1262 radio = new Module(RADIO_CS_PIN, RADIO_DIO1_PIN, RADIO_RST_PIN, RADIO_BUSY_PIN);
 #endif
@@ -80,6 +87,31 @@ namespace LoRa_Utils {
         operationDone = true;
     }
 
+    float normalizeBandwidthKHz(long bwHz) {
+        if (bwHz == 7810 || bwHz == 7800)   return 7.8f;
+        if (bwHz == 10420 || bwHz == 10400) return 10.4f;
+        if (bwHz == 15630 || bwHz == 15600) return 15.6f;
+        if (bwHz == 20830 || bwHz == 20800) return 20.8f;
+        if (bwHz == 31250)                  return 31.25f;
+        if (bwHz == 41670 || bwHz == 41700) return 41.7f;
+        if (bwHz == 62500)                  return 62.5f;
+        return (float)bwHz / 1000.0f;
+    }
+
+    bool applyNarrowbandLDRO(uint8_t sf, float bwKHz) {
+        // LoRa 符号时长 Ts = 2^SF / BW(kHz) (ms)；Ts >= 16.38 ms 时强制开启 LDRO
+        float symbolDurationMs = (float)(1UL << sf) / bwKHz;
+        bool enableLdro = (symbolDurationMs >= 16.38f);
+        #if defined(HAS_SX1262) || defined(HAS_SX1268) || defined(HAS_LLCC68) || defined(HAS_SX1278) || defined(HAS_SX1276)
+            if (enableLdro) {
+                radio.forceLDRO(true);
+            } else {
+                radio.autoLDRO();
+            }
+        #endif
+        return enableLdro;
+    }
+
     int validPower(int requested) {
         const int maxPower = (RADIO_MAX_POWER < CHIP_MAX_POWER) ? RADIO_MAX_POWER : CHIP_MAX_POWER;
         int power = constrain(requested, CHIP_MIN_POWER, maxPower);
@@ -110,6 +142,10 @@ namespace LoRa_Utils {
         if (state != RADIOLIB_ERR_NONE) {
             logger.log(logging::LoggerLevel::LOGGER_LEVEL_ERROR, "LoRa", "setOutputPower failed! State: %d", state);    // log and keep going
         }
+        // setOutputPower() 会重置 PA 斜坡时间，外置大功率 PA 需在之后重新设为 800us 平滑起发
+        #if defined(HAS_SX1262) || defined(HAS_SX1268) || defined(HAS_LLCC68)
+            radio.setPaRampTime(RADIOLIB_SX126X_PA_RAMP_800U);
+        #endif
     }
 
     void changeFreq() {
@@ -120,16 +156,14 @@ namespace LoRa_Utils {
         }
         currentLoRaType = &Config.loraTypes[loraIndex];
 
-        float freq = (float)currentLoRaType->frequency/1000000;
+        float freq = (float)(((double)currentLoRaType->frequency + (double)LORA_FREQ_OFFSET_HZ) / 1000000.0);
         radio.setFrequency(freq);
         radio.setSpreadingFactor(currentLoRaType->spreadingFactor);
-        float signalBandwidth = currentLoRaType->signalBandwidth/1000;
-        radio.setBandwidth(signalBandwidth);
+        float signalBandwidth = normalizeBandwidthKHz(currentLoRaType->signalBandwidth);
+        int bwState = radio.setBandwidth(signalBandwidth);
         radio.setCodingRate(currentLoRaType->codingRate4);
+        bool ldroOn = applyNarrowbandLDRO(currentLoRaType->spreadingFactor, signalBandwidth);
         setPower(currentLoRaType->power);
-        #if defined(TTGO_T_BEAM_1W)
-            radio.setPaRampTime(RADIOLIB_SX126X_PA_RAMP_800U);  // after setPower(): setOutputPower() resets the PA ramp time
-        #endif
 
         String loraCountryFreq;
         switch (loraIndex) {
@@ -138,16 +172,12 @@ namespace LoRa_Utils {
             case 2: loraCountryFreq = "UK"; break;
             case 3: loraCountryFreq = "US"; break;
         }
-        String currentLoRainfo = "LoRa ";
-        currentLoRainfo += loraCountryFreq;
-        currentLoRainfo += " / Freq: ";
-        currentLoRainfo += String(currentLoRaType->frequency);
-        currentLoRainfo += " / SF:";
-        currentLoRainfo += String(currentLoRaType->spreadingFactor);
-        currentLoRainfo += " / CR: ";
-        currentLoRainfo += String(currentLoRaType->codingRate4);
+        logger.log(logging::LoggerLevel::LOGGER_LEVEL_INFO, "LoRa",
+            "changeFreq %s | Freq:%.4f MHz (off:%d Hz) SF:%d BW:%.2f kHz(st:%d) CR:4/%d LDRO:%s Pwr:%d",
+            loraCountryFreq.c_str(), freq, (int)LORA_FREQ_OFFSET_HZ,
+            currentLoRaType->spreadingFactor, signalBandwidth, bwState,
+            currentLoRaType->codingRate4, ldroOn ? "ON" : "AUTO", currentLoRaType->power);
 
-        logger.log(logging::LoggerLevel::LOGGER_LEVEL_DEBUG, "LoRa", currentLoRainfo.c_str());
         displayShow("LORA FREQ>", "", "CHANGED TO: " + loraCountryFreq, "", "", "", 2000);
         #if defined(RADIO_MIN_FREQ) && defined(RADIO_MAX_FREQ)
             if (isFreqOutOfRange()) showFreqOutOfRange();
@@ -170,7 +200,7 @@ namespace LoRa_Utils {
         #else
             SPI.begin(RADIO_SCLK_PIN, RADIO_MISO_PIN, RADIO_MOSI_PIN);
         #endif
-        float freq = (float)currentLoRaType->frequency/1000000;
+        float freq = (float)(((double)currentLoRaType->frequency + (double)LORA_FREQ_OFFSET_HZ) / 1000000.0);
         #if defined(RADIO_HAS_XTAL)
             radio.XTAL = true;
         #endif
@@ -185,16 +215,30 @@ namespace LoRa_Utils {
             logger.log(logging::LoggerLevel::LOGGER_LEVEL_ERROR, "LoRa", "Starting LoRa failed! State: %d", state);
             while (true);
         }
+
+        // 提前配置 TCXO（不依赖板型宏是否漏写 HAS_TCXO），随后重设频率使 433MHz 镜像校准生效
+        #if (defined(HAS_SX1262) || defined(HAS_SX1268)) && !defined(RADIO_HAS_XTAL)
+            int tcxoState = radio.setTCXO(E22_TCXO_VOLTAGE, E22_TCXO_DELAY_US);
+            logger.log(logging::LoggerLevel::LOGGER_LEVEL_INFO, "LoRa", "setTCXO(%.1fV, %dus) state: %d",
+                E22_TCXO_VOLTAGE, E22_TCXO_DELAY_US, tcxoState);
+            int freqState = radio.setFrequency(freq);
+            if (freqState != RADIOLIB_ERR_NONE) {
+                logger.log(logging::LoggerLevel::LOGGER_LEVEL_ERROR, "LoRa", "setFrequency after TCXO failed! State: %d", freqState);
+            }
+        #endif
+
         #if defined(HAS_SX1262) || defined(HAS_SX1268) || defined(HAS_LLCC68)
             radio.setDio1Action(setFlag);
         #endif
         #if defined(HAS_SX1278) || defined(HAS_SX1276)
             radio.setDio0Action(setFlag, RISING);
         #endif
+
         radio.setSpreadingFactor(currentLoRaType->spreadingFactor);
-        float signalBandwidth = currentLoRaType->signalBandwidth/1000;
-        radio.setBandwidth(signalBandwidth);
+        float signalBandwidth = normalizeBandwidthKHz(currentLoRaType->signalBandwidth);
+        int bwState = radio.setBandwidth(signalBandwidth);
         radio.setCodingRate(currentLoRaType->codingRate4);
+        bool ldroOn = applyNarrowbandLDRO(currentLoRaType->spreadingFactor, signalBandwidth);
         radio.setCRC(true);
 
         #if defined(RADIO_RXEN) && defined(RADIO_TXEN)
@@ -207,7 +251,7 @@ namespace LoRa_Utils {
         setPower(currentLoRaType->power);
         #if defined(HAS_SX1278) || defined(HAS_SX1276)
             radio.setCurrentLimit(120); // OCP ceiling for SX127x: ~120mA needed at +20dBm (not a fixed consumption)
-        #else                           // SX1262 / SX1268 / LLCC68 (also 1W Ebyte E22 / E220 modules)
+        #else                           // SX1262 / SX1268 / LLCC68 (also 1W/2W Ebyte E22 modules)
             radio.setCurrentLimit(140);
         #endif
 
@@ -220,13 +264,14 @@ namespace LoRa_Utils {
         #endif
         #if defined(TTGO_T_BEAM_1W)
             radio.setDio2AsRfSwitch(true);                          // DIO2 drives the 1W PA
-            radio.setPaRampTime(RADIOLIB_SX126X_PA_RAMP_800U);      // PA needs >800us to settle (default 200us)
-        #endif
-        #ifdef HAS_TCXO
-            radio.setTCXO(1.8);
         #endif
 
-        logger.log(logging::LoggerLevel::LOGGER_LEVEL_INFO, "LoRa", "LoRa init done!");
+        logger.log(logging::LoggerLevel::LOGGER_LEVEL_INFO, "LoRa",
+            "LoRa init done! Freq:%.4f MHz (off:%d Hz) SF:%d BW:%.2f kHz(st:%d) CR:4/%d LDRO:%s Pwr:%d",
+            freq, (int)LORA_FREQ_OFFSET_HZ, currentLoRaType->spreadingFactor,
+            signalBandwidth, bwState, currentLoRaType->codingRate4,
+            ldroOn ? "ON" : "AUTO", currentLoRaType->power);
+
         #if defined(RADIO_MIN_FREQ) && defined(RADIO_MAX_FREQ)
             if (isFreqOutOfRange()) showFreqOutOfRange();
         #endif
@@ -292,9 +337,6 @@ namespace LoRa_Utils {
             if (cadNoticeShown) displayShow("<<< TX >>>", "", newPacket, 0);
         }
         logger.log(logging::LoggerLevel::LOGGER_LEVEL_INFO, "LoRa Tx","---> %s", newPacket.c_str());
-        /*logger.log(logging::LoggerLevel::LOGGER_LEVEL_WARN, "LoRa","Send data: %s", newPacket.c_str());
-        logger.log(logging::LoggerLevel::LOGGER_LEVEL_ERROR, "LoRa","Send data: %s", newPacket.c_str());
-        logger.log(logging::LoggerLevel::LOGGER_LEVEL_DEBUG, "LoRa","Send data: %s", newPacket.c_str());*/
 
         if (Config.ptt.active) {
             digitalWrite(Config.ptt.io_pin, Config.ptt.reverse ? LOW : HIGH);
@@ -315,16 +357,17 @@ namespace LoRa_Utils {
         #ifdef FAN_CTRL_PIN
             THERMAL_Utils::onTxStart();
         #endif
+        unsigned long txStart = millis();
         int state = radio.transmit("\x3c\xff\x01" + newPacket);
+        unsigned long txDuration = millis() - txStart;
         #ifdef FAN_CTRL_PIN
             THERMAL_Utils::onTxEnd();
         #endif
         transmitFlag = true;
         if (state == RADIOLIB_ERR_NONE) {
-            //Serial.println(F("success!"));
+            logger.log(logging::LoggerLevel::LOGGER_LEVEL_INFO, "LoRa Tx", "Tx OK in %lu ms", txDuration);
         } else {
-            Serial.print(F("Tx failed, code "));
-            Serial.println(state);
+            logger.log(logging::LoggerLevel::LOGGER_LEVEL_ERROR, "LoRa Tx", "Tx failed, code %d (after %lu ms)", state, txDuration);
         }
 
         if (Config.notification.ledTx) {
@@ -341,6 +384,9 @@ namespace LoRa_Utils {
     }
 
     void wakeRadio() {
+        #if defined(HAS_SX1262) || defined(HAS_SX1268) || defined(HAS_LLCC68)
+            radio.setRxBoostedGainMode(true);
+        #endif
         radio.startReceive();
     }
 
@@ -357,7 +403,8 @@ namespace LoRa_Utils {
             receivedLoraPacket.snr        = radio.getSNR();
             receivedLoraPacket.freqError  = radio.getFrequencyError();
         } else {
-            //
+            logger.log(logging::LoggerLevel::LOGGER_LEVEL_WARN, "LoRa Rx", "Sleep Rx failed, code %d | RSSI:%.1f SNR:%.1f FreqErr:%ld Hz",
+                state, radio.getRSSI(), radio.getSNR(), (long)radio.getFrequencyError());
         }
         return receivedLoraPacket;
     }
@@ -375,17 +422,21 @@ namespace LoRa_Utils {
                 transmitFlag = false;
             } else {
                 int state = radio.readData(packet);
+                float rssi = radio.getRSSI();
+                float snr  = radio.getSNR();
+                long freqErr = (long)radio.getFrequencyError();
                 if (state == RADIOLIB_ERR_NONE) {
                     if(!packet.isEmpty()) {
-                        logger.log(logging::LoggerLevel::LOGGER_LEVEL_INFO, "LoRa Rx","---> %s", packet.substring(3).c_str());
                         receivedLoraPacket.text       = packet;
-                        receivedLoraPacket.rssi       = radio.getRSSI();
-                        receivedLoraPacket.snr        = radio.getSNR();
-                        receivedLoraPacket.freqError  = radio.getFrequencyError();
+                        receivedLoraPacket.rssi       = rssi;
+                        receivedLoraPacket.snr        = snr;
+                        receivedLoraPacket.freqError  = freqErr;
+                        logger.log(logging::LoggerLevel::LOGGER_LEVEL_INFO, "LoRa Rx", "---> %s | RSSI:%.1f SNR:%.1f FreqErr:%ld Hz",
+                            packet.substring(3).c_str(), rssi, snr, freqErr);
                     }
                 } else {
-                    Serial.print(F("Rx failed, code "));   // 7 = CRC mismatch
-                    Serial.println(state);
+                    logger.log(logging::LoggerLevel::LOGGER_LEVEL_WARN, "LoRa Rx", "Rx failed, code %d | RSSI:%.1f SNR:%.1f FreqErr:%ld Hz",
+                        state, rssi, snr, freqErr);
                 }
             }
         }
